@@ -1,9 +1,10 @@
 name: intel mac
 
-# Zeron.app for Intel Macs (x86_64), without dictation (crates/voice: ONNX
-# Runtime has no Intel macOS build). Builds the engine and the zgx app on an
-# Intel runner, packages them as release.yml's macOS job does, checks the
+# Zeron.app for Intel Macs (x86_64). Builds the engine and the zgx app on an
+# Intel runner, packages them as zgx-build.yml's macOS job does, checks the
 # bundle, and publishes the dmg as a GitHub release of this repository.
+# Dictation is upstream's (crates/voice, transcribe.cpp built from source); on
+# an Intel Mac its engine skips the Metal GPU by itself and runs on the CPU.
 # Developer ID signed and notarized when apple-release's five Apple secrets
 # are configured. Without them, builds remain ad-hoc signed.
 #
@@ -124,8 +125,9 @@ jobs:
           workspaces: |
             . -> target
             apps/zgx -> target
-      # The dictation stand-in: says why, never opens the microphone.
-      - name: voice tests (no speech runtime on Intel)
+      # Upstream tests dictation on Linux only: this builds its speech engine
+      # (transcribe.cpp, CMake) for Intel and runs the capture and worker tests.
+      - name: voice tests on Intel
         run: cargo test --locked -p zeron-voice --lib
       - name: no speech runtime in the build
         run: |
@@ -208,7 +210,7 @@ jobs:
           else
             signing_notes="Ad-hoc signed: after copying Zeron.app to Applications, open it once with right-click → Open, or System Settings → Privacy & Security → Open Anyway."
           fi
-          notes="Zeron $ZGX_VERSION for Intel Macs (x86_64), built from $(git rev-parse --short HEAD) (${{ github.ref_name }}${{ inputs.upstream_tag && format(' + {0}', inputs.upstream_tag) || '' }}). Installed copies update themselves from here. Dictation is not included (ONNX Runtime has no Intel macOS build). $signing_notes"
+          notes="Zeron $ZGX_VERSION for Intel Macs (x86_64), built from $(git rev-parse --short HEAD) (${{ github.ref_name }}${{ inputs.upstream_tag && format(' + {0}', inputs.upstream_tag) || '' }}). Installed copies update themselves from here. Dictation runs on the CPU; turn it on in Settings → Voice. $signing_notes"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
             gh release edit "$tag" --notes "$notes" --latest

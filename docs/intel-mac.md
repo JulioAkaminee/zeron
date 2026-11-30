@@ -2,9 +2,28 @@
 
 `intel-mac.yml` builds the app from `intel-mac`, merging the upstream stable
 tag requested by `intel-mac-sync.yml`. The Intel app uses this fork's
-`intel-feed` release for updates. Local dictation is unavailable on Intel;
-its switch, microphone button and shortcut cannot start a recording or
-download the speech model.
+`intel-feed` release for updates.
+
+Local dictation is upstream's, unchanged. Its speech engine (transcribe.cpp)
+is built from source and skips the Metal GPUs of Intel Macs, which lack what
+its kernels need, so models run on the CPU. Cohere Transcribe is much slower
+there than Parakeet Ultra.
+
+## When a release no longer merges
+
+The build merges the requested tag into `intel-mac` and does not push the
+result back. If that step reports conflicts, no update is published until the
+merge is done by hand:
+
+```sh
+git fetch upstream --tags   # upstream = https://github.com/zeronsh/zeron.git
+git switch intel-mac
+git merge vX.Y.Z            # resolve, commit
+git push origin intel-mac   # builds and publishes
+```
+
+Keep the fork's changes small, so this stays rare: they are the compiled update
+feed (`crates/update`), this document, the signing script and the workflow.
 
 ## Developer ID signing and notarization
 

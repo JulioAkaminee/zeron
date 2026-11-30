@@ -97,6 +97,16 @@ pub fn plain(rel: &str) -> bool {
 /// that `keep` keeps. Dot folders are skipped.
 pub fn files(dir: &Path, keep: impl Fn(&str) -> bool) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
+    walk(dir, keep, |rel, path, _| {
+        out.insert(rel, path);
+    });
+    out
+}
+
+/// Each regular file under `dir` that `keep` keeps, as [`files`] finds them,
+/// handed to `each` with its folder entry (which has its size and time
+/// written: on Windows without opening the file, which `fs::metadata` does).
+fn walk(dir: &Path, keep: impl Fn(&str) -> bool, mut each: impl FnMut(String, PathBuf, &std::fs::DirEntry)) {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(at) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&at) else { continue };
@@ -110,11 +120,10 @@ pub fn files(dir: &Path, keep: impl Fn(&str) -> bool) -> BTreeMap<String, PathBu
                     stack.push(path);
                 }
             } else if kind.is_file() && plain(&rel) && keep(&rel) {
-                out.insert(rel, path);
+                each(rel, path, &entry);
             }
         }
     }
-    out
 }
 
 /// Writes `bytes` to `path` unless it holds them already (through a file
@@ -137,13 +146,33 @@ pub fn put(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 /// touching only what differs and leaving `keep`'s paths alone: how many
 /// files changed.
 pub fn mirror(to: &Path, want: &BTreeMap<String, PathBuf>, keep: impl Fn(&str) -> bool) -> std::io::Result<usize> {
-    let mut changed = 0;
-    for (rel, from) in want {
+    mirror_reading(to, want, keep, |_, _| {})
+}
+
+/// [`mirror`], handing each wanted file's bytes to `read` as they're read.
+///
+/// The files are read and written on several threads: on Windows, the
+/// antivirus scans each file as it's first read and as it's written, one at
+/// a time on the thread doing it, so a thousand files laid down one by one
+/// (a first launch, Zeron's own copied twice over) took six seconds before
+/// the window could open, and a few at once take a fraction of that.
+fn mirror_reading(
+    to: &Path,
+    want: &BTreeMap<String, PathBuf>,
+    keep: impl Fn(&str) -> bool,
+    read: impl Fn(&str, &[u8]) + Sync,
+) -> std::io::Result<usize> {
+    let changed = std::sync::atomic::AtomicUsize::new(0);
+    let jobs: Vec<(&String, &PathBuf)> = want.iter().collect();
+    in_parallel(&jobs, |&(rel, from)| {
         let bytes = std::fs::read(from)?;
+        read(rel, &bytes);
         if put(&to.join(rel), &bytes)? {
-            changed += 1;
+            changed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
+        Ok(())
+    })?;
+    let mut changed = changed.into_inner();
     for (rel, path) in files(to, |_| true) {
         if !want.contains_key(&rel) && !keep(&rel) {
             std::fs::remove_file(path)?;
@@ -153,6 +182,39 @@ pub fn mirror(to: &Path, want: &BTreeMap<String, PathBuf>, keep: impl Fn(&str) -
     Ok(changed)
 }
 
+/// The most threads [`in_parallel`] uses: past this, laying files down
+/// went no faster on Windows (Defender's own scanning was the limit).
+const MAX_FILE_THREADS: usize = 8;
+
+/// `work` for each of `jobs`, on up to [`MAX_FILE_THREADS`] threads, each
+/// taking the next job as it finishes one: the first error, once every
+/// thread has stopped (no new job is started after an error).
+fn in_parallel<T: Sync>(jobs: &[T], work: impl Fn(&T) -> std::io::Result<()> + Sync) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_FILE_THREADS).min(jobs.len());
+    if threads <= 1 {
+        return jobs.iter().try_for_each(work);
+    }
+    let (next, failed, error) = (AtomicUsize::new(0), AtomicBool::new(false), std::sync::Mutex::new(None));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    if let Err(e) = work(job) {
+                        failed.store(true, Ordering::Relaxed);
+                        error.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                    }
+                }
+            });
+        }
+    });
+    match error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// `.zeron`, as `ui/` has it now: the app's files, their hashes, the catalog
 /// of screens (what each draws, the hooks it declares) and Zeron's manifest;
 /// and the official templates beside it, as this build ships them
@@ -160,11 +222,12 @@ pub fn mirror(to: &Path, want: &BTreeMap<String, PathBuf>, keep: impl Fn(&str) -
 pub fn sync_zeron(ui: &Path, templates: &Path) -> std::io::Result<usize> {
     let dir = templates.join(ZERON);
     let want = files(ui, |rel| !not_the_app(rel));
-    let changed = mirror(&dir, &want, |rel| rel == "zeron-template.json")?;
-    let hashes: BTreeMap<String, String> = want
-        .iter()
-        .filter_map(|(rel, path)| std::fs::read(path).ok().map(|b| (rel.clone(), hash(&b))))
-        .collect();
+    // Each file's hash from the bytes the copy read (`ui/` read once).
+    let hashes = std::sync::Mutex::new(BTreeMap::new());
+    let changed = mirror_reading(&dir, &want, |rel| rel == "zeron-template.json", |rel, bytes| {
+        hashes.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.to_string(), hash(bytes));
+    })?;
+    let hashes: BTreeMap<String, String> = hashes.into_inner().unwrap_or_else(|p| p.into_inner());
     let json = |v: serde_json::Value| serde_json::to_vec_pretty(&v).unwrap_or_default();
     put(&dir.join(".hashes.json"), &json(serde_json::json!(hashes)))?;
     put(&dir.join(".catalog.json"), &json(super::templates::catalog(ui)))?;
@@ -219,6 +282,142 @@ pub struct Overlay {
 /// `failed` files (Zeron's show in their place) and the paths never templated.
 /// Zeron's own alone for `BUILTIN`, or `whole_failed`. How many files changed.
 pub fn compose(templates: &Path, id: &str, failed: &BTreeSet<String>, whole_failed: bool) -> std::io::Result<(usize, Overlay)> {
+    compose_from(templates, id, &templates.join(id), failed, whole_failed)
+}
+
+/// `compose`, template `id`'s files read from `source` (a `snapshot` of it).
+pub fn compose_from(templates: &Path, id: &str, source: &Path, failed: &BTreeSet<String>, whole_failed: bool) -> std::io::Result<(usize, Overlay)> {
+    // (A copy gone, by another Zeron on this data folder say: nothing laid,
+    // never Zeron's own taken for the template's.)
+    if id != BUILTIN && !whole_failed && !source.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} isn't there", source.display())));
+    }
+    let (want, overlay) = plan_from(templates, id, source, failed, whole_failed);
+    let changed = mirror(&templates.join(LIVE), &want, |_| false)?;
+    Ok((changed, overlay))
+}
+
+/// Where a look keeps the copy of a template it judges and lays from
+/// (`snapshot`): the host's own, a dot folder no template's id can be.
+pub const SNAPSHOTS: &str = ".snapshots";
+
+static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Template `id`'s files copied once into a folder of the host's own
+/// (`SNAPSHOTS/<pid>-<n>/<id>`): what's judged (`preview::judged`) and what's
+/// laid (`compose_from`), so no edit comes between. Every regular file, read
+/// once (what's copied is what's judged). Left out, and said (`plain` false:
+/// such a copy is never Zeron's official one): a link or anything else that
+/// isn't a file or folder (never followed), a dot folder (`.git`: not the
+/// template's interface), a file gone or unreadable as it's copied (an
+/// editor's save renames one away). This process's earlier copies go; any
+/// other's stays (another Zeron on this data folder may be laying from it).
+pub fn snapshot(templates: &Path, id: &str) -> std::io::Result<(PathBuf, bool)> {
+    let root = templates.join(SNAPSHOTS);
+    let mine = format!("{}-", std::process::id());
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&mine) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let n = SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let to = root.join(format!("{mine}{n}")).join(id);
+    std::fs::create_dir_all(&to)?;
+    let from = templates.join(id);
+    let mut plain = true;
+    let mut stack = vec![from.clone()];
+    // (A template folder that isn't there: no copy, never an empty one.)
+    std::fs::read_dir(&from)?;
+    while let Some(at) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            plain = false;
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                plain = false;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&from) else { continue };
+            if kind.is_dir() {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    plain = false;
+                    continue;
+                }
+                std::fs::create_dir_all(to.join(rel))?;
+                stack.push(path);
+            } else if kind.is_file() {
+                match std::fs::read(&path) {
+                    Ok(bytes) => std::fs::write(to.join(rel), bytes)?,
+                    Err(_) => plain = false,
+                }
+            } else {
+                plain = false;
+            }
+        }
+    }
+    Ok((to, plain))
+}
+
+/// The copies a launch finds (`snapshot`): its own earlier ones (a crash's),
+/// and any a day old, gone.
+pub fn clear_snapshots(templates: &Path) {
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(templates.join(SNAPSHOTS)) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day);
+        if old || entry.file_name().to_string_lossy().starts_with(&format!("{}-", std::process::id())) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// How what `.live` holds of a template was judged when it was laid
+/// (`preview::judged` of the copy laid): its id, whether it's Zeron's official
+/// one, and its digest, by which what you kept is asked. Kept beside what you
+/// kept (`preview::judged_record`), so a launch that runs `.live` as it is
+/// judges what it runs, never the folder as it is now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Judged {
+    pub id: String,
+    pub official: bool,
+    pub digest: String,
+}
+
+impl Judged {
+    /// The record at `at` (`preview::judged_record`, beside the approvals,
+    /// out of the templates' folder), if it's of `templates`.
+    pub fn read(at: &Path, templates: &Path) -> Option<Self> {
+        let v = read_json(at);
+        (v["templates"].as_str()? == templates.to_string_lossy()).then_some(())?;
+        Some(Self { id: v["id"].as_str()?.to_string(), official: v["official"].as_bool()?, digest: v["digest"].as_str()?.to_string() })
+    }
+
+    pub fn write(&self, at: &Path, templates: &Path) -> std::io::Result<bool> {
+        let v = serde_json::json!({ "templates": templates.to_string_lossy(), "id": self.id, "official": self.official, "digest": self.digest });
+        if let Some(dir) = at.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        put(at, &serde_json::to_vec_pretty(&v).unwrap_or_default())
+    }
+
+    /// Gone: what `.live` holds is unknown (a lay-down under way).
+    pub fn forget(at: &Path) {
+        let _ = std::fs::remove_file(at);
+    }
+}
+
+/// What `compose` lays down, each file's source by its path in `.live`, and
+/// the overlay that is: folders listed, nothing read.
+pub fn plan(templates: &Path, id: &str, failed: &BTreeSet<String>, whole_failed: bool) -> (BTreeMap<String, PathBuf>, Overlay) {
+    plan_from(templates, id, &templates.join(id), failed, whole_failed)
+}
+
+/// `plan`, template `id`'s files read from `source`.
+pub fn plan_from(templates: &Path, id: &str, source: &Path, failed: &BTreeSet<String>, whole_failed: bool) -> (BTreeMap<String, PathBuf>, Overlay) {
     let mut want = files(&templates.join(ZERON), |rel| !template_meta(rel));
     let mut from_template = BTreeSet::new();
     if id != BUILTIN && !whole_failed {
@@ -226,7 +425,7 @@ pub fn compose(templates: &Path, id: &str, failed: &BTreeSet<String>, whole_fail
         // stands in for Zeron's `app.luau` (one file on a case-insensitive
         // filesystem), never both written, whichever sorts last winning.
         let mut spelled: BTreeMap<String, String> = want.keys().map(|rel| (zeron_plugin_guard::path::fold(rel), rel.clone())).collect();
-        for (rel, path) in files(&templates.join(id), |rel| !template_meta(rel)) {
+        for (rel, path) in files(source, |rel| !template_meta(rel)) {
             if never_templated(&rel) || failed.contains(&rel) {
                 continue;
             }
@@ -240,8 +439,64 @@ pub fn compose(templates: &Path, id: &str, failed: &BTreeSet<String>, whole_fail
             want.insert(rel, path);
         }
     }
-    let changed = mirror(&templates.join(LIVE), &want, |_| false)?;
-    Ok((changed, Overlay { template: id.to_string(), from_template }))
+    (want, Overlay { template: id.to_string(), from_template })
+}
+
+/// Beside the templates: what a launch last laid `.live` down from, and
+/// `.live` as that left it (`LaunchStamp`).
+pub const LAUNCH_STAMP: &str = ".launch-stamp.json";
+
+/// What a launch lays `.live` down from, as it stands (each file's path,
+/// size and time written; nothing read): this Zeron, `ui/`, the active
+/// template, and `.live` itself. A launch that finds the one the last left
+/// needs neither `sync_zeron` nor `compose`, which read every file of
+/// Zeron's (twice) to write none: a quarter of a second of a warm launch
+/// spent before the window, more from a cold disk. Anything changed since
+/// (an update, a template edited or switched, `.live` written by anyone)
+/// stamps differently, and the launch lays everything down as before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchStamp {
+    pub zeron: String,
+    pub ui: String,
+    pub id: String,
+    pub template: String,
+    pub live: String,
+}
+
+impl LaunchStamp {
+    /// `ui/` and template `id` under `templates` as they stand now.
+    pub fn now(ui: &Path, templates: &Path, id: &str) -> Self {
+        Self {
+            zeron: ZERON_VERSION.to_string(),
+            ui: ui_stamp(ui),
+            id: id.to_string(),
+            template: if id == BUILTIN { String::new() } else { template_stamp(&templates.join(id)) },
+            live: listed_stamp(&templates.join(LIVE), |_| true),
+        }
+    }
+
+    /// The one the last launch left, if any.
+    pub fn read(templates: &Path) -> Option<Self> {
+        let v = read_json(&templates.join(LAUNCH_STAMP));
+        let field = |k: &str| v[k].as_str().map(str::to_string);
+        Some(Self { zeron: field("zeron")?, ui: field("ui")?, id: field("id")?, template: field("template")?, live: field("live")? })
+    }
+
+    pub fn write(&self, templates: &Path) -> std::io::Result<bool> {
+        let v = serde_json::json!({
+            "zeron": self.zeron, "ui": self.ui, "id": self.id, "template": self.template, "live": self.live,
+        });
+        put(&templates.join(LAUNCH_STAMP), &serde_json::to_vec_pretty(&v).unwrap_or_default())
+    }
+
+    /// Whether `.live` can run as it is: laid from just this, and whole
+    /// (Zeron's copy and its hashes there, the official templates too).
+    pub fn still_laid(&self, ui: &Path, templates: &Path) -> bool {
+        Self::read(templates).as_ref() == Some(self)
+            && templates.join(LIVE).join("app.luau").is_file()
+            && templates.join(ZERON).join(".hashes.json").is_file()
+            && !super::official::missing(ui, templates)
+    }
 }
 
 /// The files of `.live` an error names, first mention first: each
@@ -303,23 +558,41 @@ pub fn blame(error: &str, templates: &Path, overlay: &Overlay) -> Option<String>
 /// last written. A save changes it, so a failure recorded against it is
 /// tried again once the file is edited.
 pub fn file_stamp(path: &Path) -> String {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            let at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-            format!("{}:{}", meta.len(), at.as_nanos())
-        }
-        Err(_) => String::new(),
-    }
+    std::fs::metadata(path).map(|meta| stamp_of(&meta)).unwrap_or_default()
+}
+
+fn stamp_of(meta: &std::fs::Metadata) -> String {
+    let at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    format!("{}:{}", meta.len(), at.as_nanos())
 }
 
 /// Everything in `dir` that `keep` keeps, as it stands (each file's path,
 /// size and time written; nothing read): a template or `ui/` edited reads
 /// as new. A stat each, where reading the bytes was most of a look's time.
 pub fn stamp(dir: &Path, keep: impl Fn(&str) -> bool) -> String {
+    stamped(dir, keep, |_, path| file_stamp(path))
+}
+
+/// [`stamp`], each file's size and time as its folder lists them: for the
+/// folders only Zeron's installer and this app write (`ui/`, `.live`), whose
+/// files are replaced whole. On Windows, asking each file opened and closed
+/// it (40 µs a file): an eighth of a second of every launch, for `ui/` and
+/// `.live`'s thousand files each. (NTFS can list a file edited through
+/// another of its links with its old size and time: so not for templates,
+/// which anyone edits.)
+pub fn listed_stamp(dir: &Path, keep: impl Fn(&str) -> bool) -> String {
+    stamped(dir, keep, |entry, path| entry.metadata().map(|meta| stamp_of(&meta)).unwrap_or_else(|_| file_stamp(path)))
+}
+
+fn stamped(dir: &Path, keep: impl Fn(&str) -> bool, stamp: impl Fn(&std::fs::DirEntry, &Path) -> String) -> String {
+    let mut stamps = BTreeMap::new();
+    walk(dir, keep, |rel, path, entry| {
+        stamps.insert(rel, stamp(entry, &path));
+    });
     let mut h = DefaultHasher::new();
-    for (rel, path) in files(dir, keep) {
+    for (rel, stamp) in stamps {
         rel.hash(&mut h);
-        file_stamp(&path).hash(&mut h);
+        stamp.hash(&mut h);
     }
     format!("{:016x}", h.finish())
 }
@@ -333,7 +606,7 @@ pub fn template_stamp(dir: &Path) -> String {
 /// `ui/`'s app files (and the official templates') as they stand:
 /// unchanged, `.zeron` needn't be copied again.
 pub fn ui_stamp(ui: &Path) -> String {
-    stamp(ui, synced)
+    listed_stamp(ui, synced)
 }
 
 /// What of `ui/` a sync copies: the app's files, and the official templates'.
@@ -411,9 +684,11 @@ pub fn watched(templates: &Path, ui: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (files_, dirs)
 }
 
-/// Whether `ui` is what a macOS app bundle shipped.
+/// Whether `ui` is what a release shipped: a macOS app bundle's, or this
+/// installed version's own folder (Windows' `beta\<version>\ui`, which an
+/// update never changes: it installs the next version beside it).
 fn in_app_bundle(ui: &Path) -> bool {
-    ui.ends_with("Contents/Resources/ui")
+    ui.ends_with("Contents/Resources/ui") || crate::bundled_ui().as_deref() == Some(ui)
 }
 
 /// `root` and every folder under it that `keep` keeps (by its path from
@@ -643,6 +918,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&templates);
     }
 
+    /// A mirror laid down on several threads is the one laid down one file
+    /// at a time: every file's bytes, what changed counted once, the ones it
+    /// doesn't want removed, and laying it again changes (or rewrites)
+    /// nothing.
+    #[test]
+    fn a_mirror_on_several_threads_lays_every_file_once() {
+        let root = dir("mirror-threads");
+        let (from, to) = (root.join("from"), root.join("to"));
+        for i in 0..300 {
+            write(&from, &format!("screens/s{}/f{i}.luau", i % 7), &format!("-- file {i}"));
+        }
+        write(&to, "screens/stale.luau", "-- not wanted");
+        write(&to, "screens/s0/f0.luau", "-- file 0");
+        let want = files(&from, |_| true);
+        assert_eq!(mirror(&to, &want, |_| false).unwrap(), 299 + 1, "every new file and the stale one, not the one already there");
+        for (rel, path) in &want {
+            assert_eq!(read(&to, rel), std::fs::read_to_string(path).unwrap(), "{rel}");
+        }
+        assert!(!to.join("screens/stale.luau").exists());
+        let at = mtime(&to.join("screens/s3/f10.luau"));
+        assert_eq!(mirror(&to, &want, |_| false).unwrap(), 0);
+        assert_eq!(mtime(&to.join("screens/s3/f10.luau")), at, "nothing rewritten");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Several threads stop at the first error, and say it.
+    #[test]
+    fn work_on_several_threads_says_its_first_error() {
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let jobs: Vec<usize> = (0..64).collect();
+        let result = in_parallel(&jobs, |&job| {
+            ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if job == 5 { Err(std::io::Error::other("job 5")) } else { Ok(()) }
+        });
+        assert_eq!(result.unwrap_err().to_string(), "job 5");
+        assert!(ran.into_inner() <= jobs.len());
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        in_parallel(&jobs, |_| {
+            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(done.into_inner(), jobs.len(), "all of them, once");
+    }
+
+    /// `.zeron`'s hashes, taken from the bytes its copy read, are each file's.
+    #[test]
+    fn zeron_s_hashes_are_its_files() {
+        let root = dir("hashes");
+        let (ui, t) = (root.join("ui"), root.join("templates"));
+        write(&ui, "app.luau", "-- app");
+        write(&ui, "screens/shell/sidebar.luau", "-- sidebar");
+        sync_zeron(&ui, &t).unwrap();
+        let hashes = read_json(&t.join(ZERON).join(".hashes.json"));
+        assert_eq!(hashes["app.luau"], hash(b"-- app"));
+        assert_eq!(hashes["screens/shell/sidebar.luau"], hash(b"-- sidebar"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder stamped as its listing says is stamped as asking each file
+    /// says (the launch stamps written before read the same), and a file
+    /// replaced restamps it.
+    #[test]
+    fn a_listed_stamp_is_the_files_own() {
+        let root = dir("listed-stamp");
+        write(&root, "app.luau", "-- app");
+        write(&root, "screens/a.luau", "-- a");
+        write(&root, ".hidden/x.luau", "-- not stamped");
+        assert_eq!(listed_stamp(&root, |_| true), stamp(&root, |_| true));
+        let before = listed_stamp(&root, |_| true);
+        put(&root.join("screens/a.luau"), b"-- a, changed").unwrap();
+        assert_ne!(listed_stamp(&root, |_| true), before);
+        assert_eq!(listed_stamp(&root, |_| true), stamp(&root, |_| true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A templates folder with a small Zeron and a template `t`.
     fn setup(name: &str) -> PathBuf {
         let root = dir(name);
@@ -839,6 +1190,59 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         write(&t, "mine/screens/x.luau", "-- mine, edited");
         assert_ne!(survey(&ui, &t, Some(&saved.ui_stamp)).template_stamp, used.template_stamp);
+    }
+
+    /// A launch lays `.live` down once; the next, finding everything as the
+    /// last left it, runs it as it is. Anything changed since lays it down
+    /// again: `ui/` (an update), the template switched or edited, `.live`
+    /// written by anyone, a file of it gone.
+    #[test]
+    fn a_launch_runs_live_as_it_is_only_while_nothing_changed() {
+        let root = dir("launch-stamp");
+        let ui = root.join("ui");
+        write(&ui, "app.luau", "-- app");
+        write(&ui, "screens/x.luau", "-- x");
+        let t = root.join("templates");
+        let lay = |id: &str| {
+            sync_zeron(&ui, &t).unwrap();
+            compose(&t, id, &Default::default(), false).unwrap();
+            LaunchStamp::now(&ui, &t, id).write(&t).unwrap();
+        };
+        let runs_as_is = |id: &str| LaunchStamp::now(&ui, &t, id).still_laid(&ui, &t);
+        // Nothing laid yet.
+        assert!(!runs_as_is(BUILTIN));
+        lay(BUILTIN);
+        assert!(runs_as_is(BUILTIN));
+        assert!(runs_as_is(BUILTIN), "looking writes nothing");
+        // Zeron's own changed (an update): laid again, then as it is.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&ui, "screens/x.luau", "-- x, updated");
+        assert!(!runs_as_is(BUILTIN));
+        lay(BUILTIN);
+        assert!(runs_as_is(BUILTIN));
+        assert_eq!(read(&t.join(LIVE), "screens/x.luau"), "-- x, updated");
+        // `.live` written by someone else, or a file of it gone.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&t.join(LIVE), "screens/x.luau", "-- not this Zeron's");
+        assert!(!runs_as_is(BUILTIN));
+        lay(BUILTIN);
+        std::fs::remove_file(t.join(LIVE).join("app.luau")).unwrap();
+        assert!(!runs_as_is(BUILTIN));
+        lay(BUILTIN);
+        assert!(runs_as_is(BUILTIN));
+        // Another template in use, then one of its files edited.
+        write(&t, "mine/zeron-template.json", r#"{"name":"Mine"}"#);
+        write(&t, "mine/screens/x.luau", "-- mine");
+        assert!(!runs_as_is("mine"));
+        lay("mine");
+        assert!(runs_as_is("mine"));
+        assert_eq!(read(&t.join(LIVE), "screens/x.luau"), "-- mine");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&t, "mine/screens/x.luau", "-- mine, edited");
+        assert!(!runs_as_is("mine"));
+        // (The overlay a launch that skips the copy still knows.)
+        let (_, overlay) = plan(&t, "mine", &Default::default(), false);
+        assert!(overlay.from_template.contains("screens/x.luau"));
     }
 
     #[test]

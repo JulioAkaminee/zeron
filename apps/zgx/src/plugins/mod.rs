@@ -202,8 +202,17 @@ struct Gh {
     watches: github::Watches<Watch>,
 }
 
+/// How long Settings → Plugins waits for what asked it to settle: past the
+/// launch (its first publish), then a moment.
+const PAGE_SETTLE_LAUNCH: std::time::Duration = std::time::Duration::from_millis(1500);
+const PAGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
 pub struct Bridge {
     host: ScriptHost,
+    /// A publish of Settings → Plugins on its way (`publish_page`), and
+    /// whether one has been made.
+    page_due: Cell<bool>,
+    page_published: Cell<bool>,
     /// Where each plugin's requests may go, as its manifest names them.
     network: network::Network,
     windows: WindowFactory,
@@ -243,7 +252,7 @@ pub struct Bridge {
     chose: Cell<bool>,
     /// Whether the active template is trusted (preview.rs), as of its id,
     /// its files' stamp and the approvals file's.
-    trust: RefCell<Option<((String, String, String), bool)>>,
+    trust: RefCell<Option<live::Judged>>,
     /// A template's files that failed (`<id>:<rel>`, by the file as it stood),
     /// Zeron's showing in their place until they change.
     failed_files: RefCell<recovery::Failures>,
@@ -297,6 +306,9 @@ pub struct Bridge {
     /// (`plugins.remote`; never loaded here).
     pub(crate) remote: remote::Remote,
     me: RefCell<Weak<Bridge>>,
+    /// The window's first load is still to come (until `set_view`):
+    /// plugins applied before it load with it, no reload.
+    first_load: Cell<bool>,
 }
 
 /// What plugins may read and ask of the app, each behind its permission,
@@ -346,6 +358,36 @@ pub fn expose_own(host: &ScriptHost, id: &str) {
 /// finished (no organization chosen): then they're asked again once it is
 /// (`auth::set_up`), on the same connection, so plugins load as setup
 /// finishes, with no relaunch. Settings → Plugins says so meanwhile.
+/// How long a launch waits for an engine already running to say which
+/// plugins it allows: an answer is a few milliseconds; past this the
+/// window doesn't wait, and they come with the connection as ever.
+const PRELOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The plugins an engine that's already running allows (`WatchPlugins`'
+/// first word), heard before the window's first load, which then loads
+/// them with it. Otherwise their list came with the connection, after the
+/// first frame, and loading them took a reload of every script in the
+/// window (a fifth of a second on an M5 Max, as the first keys are typed);
+/// the list the connection brings is now the one loaded, and changes
+/// nothing. Only what the engine says is loaded, as ever: with no engine
+/// running (a cold start), or none answering in `PRELOAD_WAIT`, nothing.
+fn preload(b: &Rc<Bridge>) {
+    let Some((port, data_dir)) = engine::get().ipc_endpoint() else { return };
+    // No engine was running at launch (none holds its data dir, or the one
+    // that does is the one this launch started, still coming up): there's
+    // none yet to ask, so none is dialled, as on a cold start before (on
+    // Windows, a port nobody listens on takes the whole wait to say so).
+    if engine::get().started_engine() || !zeron_launch::data_dir_held(&data_dir) {
+        return;
+    }
+    let Some(list) = crate::engine::rpc::ask_now(port, &data_dir, "WatchPlugins", json!({}), PRELOAD_WAIT) else {
+        return;
+    };
+    if list.get("plugins").is_some_and(Json::is_array) {
+        b.heard(&list);
+    }
+}
+
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
@@ -545,11 +587,16 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.fetch_policy(plugin_network.clone());
     // What the app's VM (a template in preview, while it is one) may reach.
     host.guard(preview::guard);
+    // Whether a template switch's first load runs (preview.rs `Switch`):
+    // Zeron's own app loads nothing then.
+    host.function(preview::SWITCHING, |_| Value::Bool(preview::switching()));
     let bridge = Rc::new(Bridge {
         host: host.clone(),
         network: plugin_network,
         windows: cx.windows.clone(),
         page: host.shared("plugins", page_value("loading", None, &[], &[])),
+        page_due: Cell::new(false),
+        page_published: Cell::new(false),
         menus: host.shared("plugins.menus", vlist(Vec::new())),
         requests: host.shared("plugins.request", vlist(Vec::new())),
         request_list: RefCell::default(),
@@ -570,7 +617,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         looking: Cell::new(false),
         look_again: Cell::new(false),
         chose: Cell::new(false),
-        trust: RefCell::default(),
+        trust: RefCell::new(LIVE_JUDGED.with(|j| j.borrow().clone())),
         failed_files: RefCell::default(),
         broken: RefCell::default(),
         fallbacks: RefCell::default(),
@@ -598,6 +645,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         reviewed: Cell::new(false),
         remote: remote::Remote::new(host.shared("plugins.remote", remote::Remote::initial())),
         me: RefCell::default(),
+        first_load: Cell::new(true),
     });
     *bridge.me.borrow_mut() = Rc::downgrade(&bridge);
     BRIDGE.with(|b| *b.borrow_mut() = Rc::downgrade(&bridge));
@@ -623,6 +671,10 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             b.later_blame(error.to_string());
         }
     });
+
+    // A launch whose engine already runs (it outlives the app): the plugins
+    // it has allowed, in the window's first load (`preload`).
+    preload(&bridge);
 
     let weak = Rc::downgrade(&bridge);
     engine::get().on_connect(move |rpc| {
@@ -719,6 +771,8 @@ fn live_overlay() -> live::Overlay {
 thread_local! {
     /// What `prepare_live` laid down, for the bridge to start from.
     static LIVE_OVERLAY: RefCell<live::Overlay> = RefCell::default();
+    /// How what the launch laid (or found laid) was judged.
+    static LIVE_JUDGED: RefCell<Option<live::Judged>> = const { RefCell::new(None) };
     /// And what it laid it down from, so the window's first look composes
     /// nothing again.
     static LIVE_LAID: RefCell<live::Laid> = RefCell::default();
@@ -734,6 +788,67 @@ pub(crate) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Sen
     heard.recv().await
 }
 
+/// Whether a look with nothing new to lay lays template `id` again, from a
+/// copy: a preview stands, what's laid is `id`'s with an app of its own (a
+/// switch from the preview lays it again after Zeron's own), and what was
+/// laid (`trust`) is approved now, so the switch would happen (a Keep).
+/// Unapproved, nothing lifts the preview: nothing to copy, look after look.
+fn lays_again(previewing: bool, overlay: &live::Overlay, trust: Option<&live::Judged>, id: &str) -> bool {
+    previewing
+        && overlay.template == id
+        && overlay.from_template.iter().any(|rel| zeron_plugin_guard::path::fold(rel) == "app.luau")
+        && trust.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)))
+}
+
+/// Template `id` (its `failed` files Zeron's; Zeron's own alone if `whole`)
+/// laid in `.live` off this thread. What `.live` holds is unknown (`laid` a
+/// default, which no look takes for laid) from the start until it's Ok, then
+/// `then`, with its `overlay`: a lay-down that fails partway leaves part of it
+/// written, and the next look lays it again. How many files changed, or why
+/// it failed (its thread stopped among them).
+pub(crate) async fn lay_down(
+    root: &Path,
+    id: String,
+    source: Option<PathBuf>,
+    failed: BTreeSet<String>,
+    whole: bool,
+    then: live::Laid,
+    judged: Option<live::Judged>,
+    laid: &RefCell<live::Laid>,
+    trust: &RefCell<Option<live::Judged>>,
+    overlay: &RefCell<live::Overlay>,
+) -> Result<usize, String> {
+    // (A template is laid from the copy it was judged by, never its folder.)
+    let source = match source {
+        Some(source) => source,
+        None if id == live::BUILTIN || whole => root.join(&id),
+        None => return Err("no copy to lay from".into()),
+    };
+    *laid.borrow_mut() = live::Laid::default();
+    *trust.borrow_mut() = None;
+    let record = preview::judged_record();
+    if let Some(at) = &record {
+        live::Judged::forget(at);
+    }
+    let at = root.to_path_buf();
+    let laying = off_thread(move || live::compose_from(&at, &id, &source, &failed, whole).map_err(|e| e.to_string()));
+    match laying.await {
+        Some(Ok((changed, laid_now))) => {
+            *overlay.borrow_mut() = laid_now;
+            *laid.borrow_mut() = then;
+            // (How what's laid now was judged, with it; and kept, for a launch
+            // that runs it as it is.)
+            if let (Some(judged), Some(at)) = (&judged, &record) {
+                let _ = judged.write(at, root);
+            }
+            *trust.borrow_mut() = judged;
+            Ok(changed)
+        }
+        Some(Err(error)) => Err(error),
+        None => Err("its thread stopped".into()),
+    }
+}
+
 /// The main window's app file: `.live/app.luau`, laid down now from Zeron's
 /// own and the active template (before the window's host is made, which
 /// fixes its file), or `ui/app.luau` where there's no templates folder.
@@ -741,8 +856,10 @@ pub(crate) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Sen
 pub fn prepare_live() -> PathBuf {
     let fallback = crate::ui_dir().join("app.luau");
     let Some(root) = templates_root() else { return fallback };
-    // The per-screen templates' copies (Oct 31, development only): gone.
+    // The per-screen templates' copies (Oct 31, development only), and a
+    // look's copy a crash left (`live::snapshot`): gone.
     let _ = std::fs::remove_dir_all(root.join(".loaded"));
+    live::clear_snapshots(&root);
     // Safe mode (preview.rs): as Zeron last closed, ⌥ held now, or a
     // template that crashed the last two launches. `--zeron-template` is
     // the same, asked on the command line.
@@ -750,33 +867,90 @@ pub fn prepare_live() -> PathBuf {
     if ZERON_TEMPLATE.swap(false, std::sync::atomic::Ordering::Relaxed) {
         preview::enter_safe();
     }
-    {
-        let id = live::active(&root);
-        preview::launch_started(id != live::BUILTIN);
-        preview::set_template_running(id != live::BUILTIN);
-        preview::set((!preview::trusted(&root, &id)).then(|| preview::Preview { name: template_name(&root, &id), id: id.clone() }));
-    }
-    if let Err(error) = live::sync_zeron(&crate::ui_dir(), &root) {
-        eprintln!("zeron-zgx: Zeron's own interface wasn't copied ({error}); running it from ui/");
-        return fallback;
-    }
     // The built-in themes once installed as templates, retired: one in use
     // gives way to the default template, wearing that theme
     // (retired_themes.rs).
     if let Some(data) = crate::engine::data_dir() {
         retired_themes::retire(&root, &data);
     }
+    let ui = crate::ui_dir();
+    // (Read once: the preview it runs as is the one laid.)
     let id = live::active(&root);
-    match live::compose(&root, &id, &Default::default(), false) {
+    preview::launch_started(id != live::BUILTIN);
+    preview::set_template_running(id != live::BUILTIN);
+    // Whether what runs has Zeron's powers, judged from what's laid
+    // (`live::Judged`), never the folder as it is now.
+    let gate = |judged: Option<&live::Judged>| {
+        let trusted = id == live::BUILTIN || judged.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)));
+        preview::set((!trusted).then(|| preview::Preview { name: template_name(&root, &id), id: id.clone() }));
+    };
+    // `.live` as the last launch left it, from the same Zeron and template:
+    // it runs as it is (live::LaunchStamp), nothing read or written, judged
+    // as it was laid. With no record of that, it's laid again.
+    let stamp = live::LaunchStamp::now(&ui, &root, &id);
+    let record = preview::judged_record();
+    let recorded = record.as_ref().and_then(|at| live::Judged::read(at, &root)).filter(|j| j.id == id);
+    if stamp.still_laid(&ui, &root) && (id == live::BUILTIN || recorded.is_some()) {
+        gate(recorded.as_ref());
+        LIVE_JUDGED.with(|j| *j.borrow_mut() = recorded);
+        let (_, overlay) = live::plan(&root, &id, &Default::default(), false);
+        LIVE_OVERLAY.with(|o| *o.borrow_mut() = overlay);
+        let laid = live::Laid { ui_stamp: stamp.ui, id, template_stamp: stamp.template, ..Default::default() };
+        LIVE_LAID.with(|l| *l.borrow_mut() = laid);
+        return root.join(live::LIVE).join("app.luau");
+    }
+    if let Err(error) = live::sync_zeron(&ui, &root) {
+        eprintln!("zeron-zgx: Zeron's own interface wasn't copied ({error}); running it from ui/");
+        return fallback;
+    }
+    zgx::profile::mark("Zeron's own interface copied");
+    // The template copied once, judged, and laid from that copy. (Its stamp
+    // as it was before the copy, for the next launch: an edit after it is
+    // laid then.)
+    let template_before = live::LaunchStamp::now(&ui, &root, &id).template;
+    let copy = if id == live::BUILTIN {
+        None
+    } else {
+        match live::snapshot(&root, &id) {
+            Ok(copy) => Some(copy),
+            Err(error) => {
+                gate(None);
+                eprintln!("zeron-zgx: the template wasn't copied ({error}); running Zeron's own from ui/");
+                return fallback;
+            }
+        }
+    };
+    let judged = match &copy {
+        Some((at, plain)) => {
+            let (official, digest) = preview::judged(&id, at, *plain);
+            Some(live::Judged { id: id.clone(), official, digest })
+        }
+        None => Some(live::Judged { id: id.clone(), ..Default::default() }),
+    };
+    gate(judged.as_ref());
+    if let Some(at) = &record {
+        live::Judged::forget(at);
+    }
+    let source = copy.map_or_else(|| root.join(&id), |(at, _)| at);
+    match live::compose_from(&root, &id, &source, &Default::default(), false) {
         Ok((_, overlay)) => {
+            if let (Some(judged), Some(at)) = (&judged, &record) {
+                let _ = judged.write(at, &root);
+            }
+            LIVE_JUDGED.with(|j| *j.borrow_mut() = judged);
             LIVE_OVERLAY.with(|o| *o.borrow_mut() = overlay);
-            let template_stamp = if id == live::BUILTIN { String::new() } else { live::template_stamp(&root.join(&id)) };
-            let laid = live::Laid { ui_stamp: live::ui_stamp(&crate::ui_dir()), id, template_stamp, ..Default::default() };
-            LIVE_LAID.with(|l| *l.borrow_mut() = laid);
             // (Pictures of templates taken from the window, before their
             // previews were drawn from their colours: gone.)
             let _ = std::fs::remove_dir_all(root.join(".previews"));
             let _ = std::fs::remove_dir_all(root.join(live::LIVE).join("previews"));
+            // What the next launch can run as it is: `.live` as this left it.
+            let mut laid_now = live::LaunchStamp::now(&ui, &root, &id);
+            laid_now.template = template_before;
+            if let Err(error) = laid_now.write(&root) {
+                eprintln!("zeron-zgx: the launch stamp wasn't kept ({error})");
+            }
+            let laid = live::Laid { ui_stamp: laid_now.ui, id, template_stamp: laid_now.template, ..Default::default() };
+            LIVE_LAID.with(|l| *l.borrow_mut() = laid);
             root.join(live::LIVE).join("app.luau")
         }
         Err(error) => {
@@ -1087,6 +1261,7 @@ fn dev_service(host: &ScriptHost, id: &str) {
 /// elements in it.
 pub fn set_view(handle: zgx::compose::ViewHandle) {
     if let Some(b) = BRIDGE.with(|b| b.borrow().upgrade()) {
+        b.first_load.set(false);
         *b.view.borrow_mut() = Some(handle);
         b.publish_page();
     }
@@ -1422,7 +1597,10 @@ impl Bridge {
         }
         *self.loaded.borrow_mut() = want.clone();
         self.host.set_plugins(want);
-        self.reload();
+        // (Before the window's first load: that load takes them.)
+        if !self.first_load.get() {
+            self.reload();
+        }
     }
 
     fn reload(&self) {
@@ -1613,34 +1791,51 @@ impl Bridge {
             let l = self.laid.borrow();
             l.id != want.id || l.template_stamp != want.template_stamp || l.whole_failed != want.whole_failed || l.failed != want.failed
         };
-        // Whether it runs with Zeron's powers (preview.rs): known before the
+        // Whether it runs with Zeron's powers (preview.rs), known before the
         // window reloads into it, so a preview's first line already runs
-        // gated. Hashed again only when its files or what you kept change.
-        let approvals = preview::approvals_path().map(|p| live::file_stamp(&p)).unwrap_or_default();
-        let trust_key = (id.clone(), want.template_stamp.clone(), approvals);
-        let cached = self.trust.borrow().as_ref().filter(|(k, _)| *k == trust_key).map(|(_, t)| *t);
-        let trusted = match cached {
-            Some(t) => t,
-            None => {
-                let (root, id) = (root.to_path_buf(), id.clone());
-                let t = off_thread(move || preview::trusted(&root, &id)).await.unwrap_or(false);
-                *self.trust.borrow_mut() = Some((trust_key, t));
-                t
-            }
+        // gated; judged from what's laid, never the folder as it is later.
+        // With anything to lay, the template is copied once (`live::snapshot`,
+        // off this thread), that copy judged, and laid from (here and in the
+        // switch's own lay-downs): no edit comes between. Else what was laid
+        // is judged again against what you kept now.
+        // (Also when there's nothing new to lay but a switch from a preview
+        // to one with an app of its own lays it again: from a copy, judged.)
+        // (What runs now, read once for this look: the switch's own.)
+        let was_previewing = preview::current();
+        let lays_again = lays_again(was_previewing.is_some(), &self.overlay.borrow(), self.trust.borrow().as_ref(), &id);
+        let copy = if id != live::BUILTIN && (compose || lays_again) {
+            let (at, of) = (root.to_path_buf(), id.clone());
+            off_thread(move || live::snapshot(&at, &of).ok()).await.flatten()
+        } else {
+            None
         };
+        // A copy is laid (here, and in the switch's own lay-downs).
+        let compose = compose || copy.is_some();
+        let judged = match &copy {
+            Some((at, plain)) => {
+                let (at, plain, of) = (at.clone(), *plain, id.clone());
+                off_thread(move || preview::judged(&of, &at, plain)).await.map(|(official, digest)| live::Judged { id: id.clone(), official, digest })
+            }
+            // (Nothing to lay: what was laid, judged then.)
+            None if !compose => self.trust.borrow().clone().filter(|j| j.id == id),
+            None => None,
+        };
+        let trusted = id == live::BUILTIN || judged.as_ref().is_some_and(|j| j.official || preview::kept(&j.id, &j.digest));
         let was = self.laid.borrow().id.clone();
         let name = template_name(root, &id);
-        preview::set_template_running(id != live::BUILTIN);
         // What a preview saved is kept with it, or goes with it; what failed
         // only because it was one is tried again (`Bridge::blame_as`).
-        let was_previewing = preview::current();
+        // (Kept or let go as what comes next loads: `Switch::finish`.)
         let kept = trusted && was_previewing.as_ref().is_some_and(|p| p.id == id);
-        if kept {
-            self.host.keep_held_state();
-        } else if was_previewing.as_ref().is_some_and(|p| trusted || p.id != id) {
-            self.host.drop_held_state();
-        }
-        preview::set((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }));
+        let dropped = !kept && was_previewing.as_ref().is_some_and(|p| trusted || p.id != id);
+        let held_state = move |host: &ScriptHost| {
+            if kept {
+                host.keep_held_state();
+            } else if dropped {
+                host.drop_held_state();
+            }
+        };
+        let switch = preview::Switch::begin((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }), id != live::BUILTIN);
         let retry = kept && {
             let files = self.failed_files.borrow_mut().forget_under(&format!("{id}:"));
             let whole = self.broken.borrow().why(&id).is_some();
@@ -1650,39 +1845,81 @@ impl Bridge {
         };
         // A switch you didn't make here (an agent's use_template, a file
         // written by hand): said by the host, whatever the template shows.
-        if was != id && !self.chose.replace(false) {
+        // (After a lay-down that failed, what ran before is unknown, `was`
+        // empty: no switch to tell of, though what you chose is used up.)
+        if was != id && !self.chose.replace(false) && !was.is_empty() {
             let by_chat = std::fs::read(root.join(".active.by.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Json>(&b).ok())
                 .is_some_and(|v| v["chat"].as_str().is_some_and(|c| !c.is_empty()));
             host_bar::notice(host_bar::Notice::switched(&name, id == live::BUILTIN, by_chat, !trusted));
         }
-        let laid = {
-            let (root, want) = (root.to_path_buf(), want.clone());
-            off_thread(move || compose.then(|| live::compose(&root, &want.id, &want.failed, want.whole_failed).map_err(|e| e.to_string())))
-            .await
-        };
         let mut changed = 0;
-        match laid.flatten() {
-            Some(Ok((n, overlay))) => {
-                changed = n;
-                *self.overlay.borrow_mut() = overlay;
-                *self.laid.borrow_mut() = want;
+        let mut was_laid = true;
+        let want_again = want.clone();
+        let source = copy.as_ref().map(|(at, _)| at.clone());
+        let laid_judged = if id == live::BUILTIN { Some(live::Judged { id: id.clone(), ..Default::default() }) } else { judged.clone() };
+        if compose && (id == live::BUILTIN || source.is_some()) {
+            let (id, failed, whole) = (want.id.clone(), want.failed.clone(), want.whole_failed);
+            match lay_down(root, id, source.clone(), failed, whole, want, laid_judged.clone(), &self.laid, &self.trust, &self.overlay).await {
+                Ok(n) => changed = n,
+                Err(error) => {
+                    was_laid = false;
+                    eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: {error}");
+                }
             }
-            Some(Err(error)) => eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: {error}"),
-            None => {}
+        } else if compose {
+            was_laid = false;
+            eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: it couldn't be copied");
         }
         self.publish_templates();
         self.publish_page();
-        if (kept || (changed > 0 && template))
-            && let Err(error) = self.host.reload()
-        {
+        // The window loads what comes next (`Switch::finish`); a switch from
+        // a preview reloads whether or not anything new was laid (what shows
+        // may be the one before still, its last reload failed).
+        let lay = {
+            let (me, root) = (self.clone(), root.to_path_buf());
+            move |which: preview::Lay| me.clone().lay_for_switch(root.clone(), which, want_again.clone(), source.clone(), laid_judged.clone())
+        };
+        let owed = preview::reload_owed();
+        let own_app = self.overlay.borrow().from_template.iter().any(|rel| zeron_plugin_guard::path::fold(rel) == "app.luau");
+        let finished = switch.finish(was_laid, kept || (changed > 0 && template), own_app, &self.host, held_state, lay).await;
+        if let preview::Finished::Failed { error, lifted } = finished {
             eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
             self.blame_as(&error, true);
+            // (What shows loaded under the preview before, a load owed:
+            // looked at again at once, and then at each change till one loads.)
+            if lifted && !owed {
+                self.look();
+            } else if lifted {
+                eprintln!("zeron-zgx: the window still owes a load: tried again at the next change");
+            }
         }
         // What failed as a preview, laid down as it is now.
         if retry {
             self.look();
+        }
+    }
+
+    /// For a switch (`preview::Switch::finish`): Zeron's own laid in
+    /// `.live`, or `want` again. Whether it was.
+    async fn lay_for_switch(self: Rc<Self>, root: PathBuf, which: preview::Lay, want: live::Laid, copy: Option<PathBuf>, judged: Option<live::Judged>) -> bool {
+        let next = which == preview::Lay::Next;
+        let (id, failed, whole) = if next { (want.id.clone(), want.failed.clone(), want.whole_failed) } else { (live::BUILTIN.to_string(), BTreeSet::new(), false) };
+        // (Zeron's own in `.live`: what the next look finds isn't what it
+        // asks for, so it lays that down again. What comes next laid again
+        // from the same copy as was judged.)
+        let (then, source, judged) = if next {
+            (want, copy, judged)
+        } else {
+            (live::Laid::default(), None, Some(live::Judged { id: live::BUILTIN.into(), ..Default::default() }))
+        };
+        match lay_down(&root, id, source, failed, whole, then, judged, &self.laid, &self.trust, &self.overlay).await {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: {error}");
+                false
+            }
         }
     }
 
@@ -1784,7 +2021,32 @@ impl Bridge {
         ]));
     }
 
+    /// Settings → Plugins brought up to date, once what asked has settled:
+    /// asks in a row (a launch makes several: the view known, the engine's
+    /// list, its look) make one, after [`PAGE_SETTLE`] ([`PAGE_SETTLE_LAUNCH`]
+    /// for a launch's first). It walks every element of the window (a tenth
+    /// of a second of a launch's main thread), and nothing a launch shows
+    /// reads it.
     fn publish_page(&self) {
+        if cfg!(test) {
+            return self.publish_page_now();
+        }
+        if self.page_due.replace(true) {
+            return;
+        }
+        let settle = if self.page_published.get() { PAGE_SETTLE } else { PAGE_SETTLE_LAUNCH };
+        let me = Rc::downgrade(&self.me());
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(settle).await;
+            if let Some(b) = me.upgrade() {
+                b.page_due.set(false);
+                b.page_published.set(true);
+                b.publish_page_now();
+            }
+        });
+    }
+
+    fn publish_page_now(&self) {
         // A plugin that failed here shows so, with why, whatever the engine
         // says of it; one placed where the template in use has nothing says
         // where it won't show, and one whose place zgx refused says why.
@@ -3077,7 +3339,7 @@ impl Bridge {
             let me = me.clone();
             move |arg| {
                 let me = me.clone();
-                async move { crate::plugins::preview::refuse("plugins.remove")?;
+                { let allowed = crate::plugins::preview::refuse("plugins.remove"); async move { allowed?;
                     let (id, device) = remote::id_and_device(&arg);
                     let elsewhere = device.is_some();
                     call_on(&me, device, "RemovePlugin", json!({ "id": id })).await?;
@@ -3090,7 +3352,7 @@ impl Bridge {
                         settings::forget_in(&dir, &id);
                     }
                     Ok(Value::Nil)
-                }
+                } }
             }
         });
         // A plugin's setting, set from its page in Settings (never by a
@@ -3135,7 +3397,7 @@ impl Bridge {
             let me = me.clone();
             move |arg| {
                 let me = me.clone();
-                async move { crate::plugins::preview::refuse("plugins.install")?;
+                { let allowed = crate::plugins::preview::refuse("plugins.install"); async move { allowed?;
                     let given = |name: &str| arg.field(name).map(text).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     let device = remote::device_of(&arg);
                     let params = match (given("path"), given("url")) {
@@ -3150,7 +3412,7 @@ impl Bridge {
                     let reply = call_on(&me, device, "InstallPlugin", params).await?;
                     eprintln!("zeron-zgx: plugins: installed {}", reply["plugin"]["id"].as_str().unwrap_or("?"));
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
         // The update found for it (what it changes in its grants is on its
@@ -3159,11 +3421,11 @@ impl Bridge {
             let me = me.clone();
             move |arg| {
                 let me = me.clone();
-                async move { crate::plugins::preview::refuse("plugins.update")?;
+                { let allowed = crate::plugins::preview::refuse("plugins.update"); async move { allowed?;
                     let (id, device) = remote::id_and_device(&arg);
                     let reply = call_on(&me, device, "UpdatePlugin", json!({ "id": id })).await?;
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
         // Every installed plugin's source checked for a new version (nil, or
@@ -3178,7 +3440,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action("plugins.new", |name| async move { crate::plugins::preview::refuse("plugins.new")?;
+        host.async_action("plugins.new", |name| { let allowed = crate::plugins::preview::refuse("plugins.new"); async move { allowed?;
             let name = text(&name).trim().to_string();
             let id = slug(&name);
             if id.len() < 2 {
@@ -3187,7 +3449,7 @@ impl Bridge {
             // A new plugin asks for nothing: what it needs, you allow later.
             let item = call("NewPlugin", json!({ "id": id, "name": name, "permissions": [] })).await?;
             Ok(Value::from(item["id"].as_str().unwrap_or(&id)))
-        });
+        } });
         host.action("plugins.open_folder", {
             let me = me.clone();
             move |id| {
@@ -3222,9 +3484,9 @@ impl Bridge {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
+                { let allowed = preview::refuse("templates.use"); async move {
                     // (A preview can't switch templates: preview.rs.)
-                    preview::refuse("templates.use")?;
+                    allowed?;
                     template_call("UseTemplate", json!({ "id": text(&id) })).await?;
                     // Chosen here, on Zeron's own Templates page (never a
                     // template's: screens/templates is never templated):
@@ -3236,7 +3498,7 @@ impl Bridge {
                         b.rewatch();
                     }
                     Ok(Value::Nil)
-                }
+                } }
             }
         });
         // A new template by the name it's given: a copy of Zeron's own.
@@ -3244,8 +3506,8 @@ impl Bridge {
             let me = me.clone();
             move |name| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.create")?;
+                { let allowed = preview::refuse("templates.create"); async move {
+                    allowed?;
                     let b = me.upgrade().ok_or("closed")?;
                     let root = b.templates_dir().ok_or("Templates aren't available right now")?;
                     let name = text(&name).trim().chars().take(60).collect::<String>();
@@ -3254,15 +3516,15 @@ impl Bridge {
                     b.look();
                     b.rewatch();
                     Ok(Value::from(new_id.as_str()))
-                }
+                } }
             }
         });
         host.async_action("templates.duplicate", {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.duplicate")?;
+                { let allowed = preview::refuse("templates.duplicate"); async move {
+                    allowed?;
                     let b = me.upgrade().ok_or("closed")?;
                     let root = b.templates_dir().ok_or("Templates aren't available right now")?;
                     let from = text(&id);
@@ -3271,15 +3533,15 @@ impl Bridge {
                     b.look();
                     b.rewatch();
                     Ok(Value::from(new_id.as_str()))
-                }
+                } }
             }
         });
         host.async_action("templates.delete", {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.delete")?;
+                { let allowed = preview::refuse("templates.delete"); async move {
+                    allowed?;
                     template_call("DeleteTemplate", json!({ "id": text(&id) })).await?;
                     // One made later under its id isn't one you kept.
                     if let Some(path) = preview::approvals_path() {
@@ -3290,15 +3552,15 @@ impl Bridge {
                         b.rewatch();
                     }
                     Ok(Value::Nil)
-                }
+                } }
             }
         });
         // Sharing (screens/templates): a template signed as yours, as one
         // file; and one brought in. Yours installs; someone else's waits for
         // you in its own consent window (template_consent), which alone can
         // allow it.
-        host.async_action("templates.export", |arg| async move {
-            preview::refuse("templates.export")?;
+        host.async_action("templates.export", |arg| { let allowed = preview::refuse("templates.export"); async move {
+            allowed?;
             let id = arg.field("id").map(text).unwrap_or_default();
             let mut path = arg.field("path").map(text).unwrap_or_default();
             // (A save dialog's name, its extension taken off.)
@@ -3306,14 +3568,14 @@ impl Bridge {
                 path.push_str(".zeron-template");
             }
             template_call("ExportTemplate", json!({ "id": id, "path": path })).await.map(|v| json_value(&v))
-        });
+        } });
         host.async_action("templates.import", {
             let me = me.clone();
             // A file (`path`, or `{ path }`) or a link (`{ url }`).
             move |arg| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.import")?;
+                { let allowed = preview::refuse("templates.import"); async move {
+                    allowed?;
                     let given = |name: &str| arg.field(name).map(text).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     let params = match (given("path").or_else(|| Some(text(&arg)).filter(|s| !s.is_empty())), given("url")) {
                         (Some(path), None) => json!({ "path": path }),
@@ -3330,7 +3592,7 @@ impl Bridge {
                         b.look();
                     }
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
         // Each template from a link (or a file) checked where it came from
@@ -3353,8 +3615,8 @@ impl Bridge {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.update")?;
+                { let allowed = preview::refuse("templates.update"); async move {
+                    allowed?;
                     let reply = template_call("UpdateTemplate", json!({ "id": text(&id) })).await?;
                     if let Some(b) = me.upgrade() {
                         // A new version with new code waits for you, as an
@@ -3366,7 +3628,7 @@ impl Bridge {
                         b.look();
                     }
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
         host.action("templates.review", {
@@ -3489,13 +3751,13 @@ pub(crate) fn set_off_action_for_tests(host: &ScriptHost) {
 fn set_off_action(host: &ScriptHost, me: Weak<Bridge>) {
     host.async_action("plugins.set_off", move |arg| {
         let me = me.clone();
-        async move {
-            preview::refuse("plugins.set_off")?;
+        { let allowed = preview::refuse("plugins.set_off"); async move {
+            allowed?;
             let (id, device) = remote::id_and_device(&arg);
             let off = arg.field("off").is_some_and(Value::truthy);
             eprintln!("zeron-zgx: plugins: {id} turned {} from Settings", if off { "off" } else { "on" });
             call_on(&me, device, "SetPluginOff", json!({ "id": id, "off": off })).await.map(|_| Value::Nil)
-        }
+        } }
     });
 }
 
