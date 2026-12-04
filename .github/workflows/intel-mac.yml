@@ -1,8 +1,10 @@
 name: intel mac
 
-# Zeron.app for Intel Macs (x86_64). Builds the engine and the zgx app on an
-# Intel runner, packages them as zgx-build.yml's macOS job does, checks the
-# bundle, and publishes the dmg as a GitHub release of this repository.
+# Zeron.app for Intel Macs (x86_64), on Intel runners, in four jobs: the
+# engine, the app and the tests build side by side, each with its own Rust
+# cache, and `package` puts the two binaries in the bundle as zgx-build.yml's
+# macOS job does, checks it, and publishes the dmg as a GitHub release of this
+# repository.
 # Dictation is upstream's (crates/voice, transcribe.cpp built from source); on
 # an Intel Mac its engine skips the Metal GPU by itself and runs on the CPU.
 # Developer ID signed and notarized when apple-release's five Apple secrets
@@ -13,6 +15,10 @@ name: intel mac
 # dmg and manifest.json for the newest build, the manifest written last.
 # intel-mac-sync.yml (on main) merges each new zeronsh/zeron release into
 # intel-mac and pushes it, which starts this build.
+#
+# The Rust caches are saved only by a job that succeeds: GitHub keeps the
+# first cache saved under a key, so one saved by a failed run (missing what it
+# never compiled) would stand in for a full one until the lock files change.
 
 on:
   push:
@@ -25,7 +31,7 @@ on:
         type: boolean
         default: false
       require_signing:
-        description: "Require valid Apple signing and notarization credentials before compiling"
+        description: "Require valid Apple signing and notarization credentials"
         type: boolean
         default: false
 
@@ -36,14 +42,14 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  ZERON_RELEASE_FEED: https://github.com/${{ github.repository }}/releases/download/intel-feed
+  ZERON_LATEST_RELEASE_PAGE: https://github.com/${{ github.repository }}/releases/latest
+
 jobs:
-  macos-x86_64:
-    runs-on: macos-15-intel
-    environment: apple-release
-    timeout-minutes: 240
-    env:
-      ZERON_RELEASE_FEED: https://github.com/${{ github.repository }}/releases/download/intel-feed
-      ZERON_LATEST_RELEASE_PAGE: https://github.com/${{ github.repository }}/releases/latest
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: check release credentials before compiling
         if: ${{ !inputs.build_only }}
@@ -55,9 +61,156 @@ jobs:
             exit 1
           fi
           gh api "repos/$GITHUB_REPOSITORY" --jq '.permissions.push == true' | grep -qx true
+
+  engine:
+    needs: preflight
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
+          persist-credentials: false
+      - name: version
+        run: |
+          test "$(uname -m)" = x86_64
+          echo "ZGX_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')" >>"$GITHUB_ENV"
+      - name: xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$xcode" ] || { echo "::error::no Xcode 26 on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >>"$GITHUB_ENV"
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: intel-engine
+          cache-on-failure: false
+          workspaces: ". -> target"
+      - name: the engine, from this commit
+        env:
+          ZERON_ENGINE_VERSION: ${{ env.ZGX_VERSION }}
+          LUAU_CXXFLAGS: -DNDEBUG
+        run: cargo build --release --locked -p zeron --bin zeron-engine
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engine
+          path: target/release/zeron-engine
+          retention-days: 1
+          if-no-files-found: error
+
+  app:
+    needs: preflight
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: version
+        run: |
+          test "$(uname -m)" = x86_64
+          echo "ZGX_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')" >>"$GITHUB_ENV"
+      - name: xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$xcode" ] || { echo "::error::no Xcode 26 on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >>"$GITHUB_ENV"
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      # zgx's terminals are Ghostty's, built with Zig 0.16 (zgx-ghostty-sys).
+      # Its library goes into zgx-ghostty-sys's rlib, in the Rust cache: Zig
+      # builds it again only when the zgx pin changes, from this cache.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/Library/Caches/zgx-ghostty
+          key: zgx-ghostty-x86_64-${{ hashFiles('apps/zgx/Cargo.lock') }}
+          restore-keys: zgx-ghostty-x86_64-
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: intel-app
+          cache-on-failure: false
+          workspaces: "apps/zgx -> target"
+      # As scripts/package-zgx-macos.sh builds it (ZGX_BIN).
+      - name: the app, from this commit
+        working-directory: apps/zgx
+        env:
+          ZERON_BETA_VERSION: ${{ env.ZGX_VERSION }}
+        run: cargo build --release --locked --features beta
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: app
+          path: apps/zgx/target/release/zeron-zgx
+          retention-days: 1
+          if-no-files-found: error
+
+  tests:
+    needs: preflight
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$xcode" ] || { echo "::error::no Xcode 26 on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >>"$GITHUB_ENV"
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/Library/Caches/zgx-ghostty
+          key: zgx-ghostty-x86_64-${{ hashFiles('apps/zgx/Cargo.lock') }}
+          restore-keys: zgx-ghostty-x86_64-
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: intel-tests
+          cache-on-failure: false
+          workspaces: |
+            . -> target
+            apps/zgx -> target
+      - name: no speech runtime in the build
+        run: |
+          if cargo tree --locked -p zeron -e normal --target x86_64-apple-darwin | grep -E '[ ─](ort|ort-sys|parakeet-rs) v[0-9]'; then
+            echo "the engine still links ONNX Runtime" >&2
+            exit 1
+          fi
+          if (cd apps/zgx && cargo tree --locked -e normal --target x86_64-apple-darwin) | grep -E '[ ─](ort|ort-sys|parakeet-rs) v[0-9]'; then
+            echo "the app still links ONNX Runtime" >&2
+            exit 1
+          fi
+      # This fork's changes to the updater (crates/update `fork_tests`).
+      - name: the fork's updater tests
+        run: cargo test --locked -p zeron-update --lib fork_tests
+      # Upstream tests dictation on Linux only: this builds its speech engine
+      # (transcribe.cpp, CMake) for Intel and runs the capture and worker tests.
+      - name: voice tests on Intel
+        run: cargo test --locked -p zeron-voice --lib
+      - name: dictation controls on Intel
+        working-directory: apps/zgx
+        # Each UI fixture has a wall-clock script budget. Running the hosts
+        # together can time out during module loading on the Intel runner,
+        # and even alone a slow runner sometimes runs out: one retry.
+        run: |
+          cargo test --release --locked --test dictation -- --test-threads=1 && exit 0
+          echo "::warning::dictation tests failed on the Intel runner; retrying once"
+          cargo test --release --locked --test dictation -- --test-threads=1
+
+  package:
+    needs: [engine, app, tests]
+    runs-on: macos-15-intel
+    environment: apple-release
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
           persist-credentials: false
       - name: version
         run: |
@@ -65,7 +218,7 @@ jobs:
           version="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
           echo "ZGX_VERSION=$version" >>"$GITHUB_ENV"
           echo "BUILD_SHA=$(git rev-parse HEAD)" >>"$GITHUB_ENV"
-          echo "building Zeron $version for $(uname -m), macOS $(sw_vers -productVersion)"
+          echo "packaging Zeron $version for $(uname -m), macOS $(sw_vers -productVersion)"
       # The app icon (dist/macos/Zeron.icon) compiles only with Xcode 26 or later;
       # the image's default Xcode is older. Use the newest Xcode 26 installed.
       - name: xcode 26
@@ -88,61 +241,14 @@ jobs:
           AC_API_ISSUER_ID: ${{ secrets.AC_API_ISSUER_ID }}
           REQUIRE_SIGNING: ${{ inputs.require_signing || false }}
         run: bash scripts/intel-macos-signing.sh prepare
-      - name: rust toolchain (rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-      # zgx's terminals are Ghostty's, built with Zig 0.16 (zgx-ghostty-sys).
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          version: 0.16.0
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/Library/Caches/zgx-ghostty
-          key: zgx-ghostty-x86_64-${{ hashFiles('apps/zgx/Cargo.lock') }}
-          restore-keys: zgx-ghostty-x86_64-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: intel-mac
-          # Keep what compiled even when a later step fails, so a rerun
-          # starts from there instead of from zero.
-          cache-on-failure: true
-          workspaces: |
-            . -> target
-            apps/zgx -> target
-      # Upstream tests dictation on Linux only: this builds its speech engine
-      # (transcribe.cpp, CMake) for Intel and runs the capture and worker tests.
-      # This fork's changes to the updater (crates/update `fork_tests`).
-      - name: the fork's updater tests
-        run: cargo test --locked -p zeron-update --lib fork_tests
-      - name: voice tests on Intel
-        run: cargo test --locked -p zeron-voice --lib
-      - name: no speech runtime in the build
-        run: |
-          if cargo tree --locked -p zeron -e normal --target x86_64-apple-darwin | grep -E '[ ─](ort|ort-sys|parakeet-rs) v[0-9]'; then
-            echo "the engine still links ONNX Runtime" >&2
-            exit 1
-          fi
-          if (cd apps/zgx && cargo tree --locked -e normal --target x86_64-apple-darwin) | grep -E '[ ─](ort|ort-sys|parakeet-rs) v[0-9]'; then
-            echo "the app still links ONNX Runtime" >&2
-            exit 1
-          fi
-      - name: dictation controls on Intel
-        working-directory: apps/zgx
-        # Each UI fixture has a wall-clock script budget. Running the hosts
-        # together can time out during module loading on the Intel runner,
-        # and even alone a slow runner sometimes runs out: one retry.
-        run: |
-          cargo test --release --locked --test dictation -- --test-threads=1 && exit 0
-          echo "::warning::dictation tests failed on the Intel runner; retrying once"
-          cargo test --release --locked --test dictation -- --test-threads=1
-      - name: the engine, from this commit
-        env:
-          ZERON_ENGINE_VERSION: ${{ env.ZGX_VERSION }}
-          LUAU_CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked -p zeron --bin zeron-engine
+          path: built
       - name: package dmg
-        env:
-          CARGO_FLAGS: --locked
-        run: ZGX_ENGINE="$GITHUB_WORKSPACE/target/release/zeron-engine" scripts/package-zgx-macos.sh
+        run: |
+          chmod +x built/engine/zeron-engine built/app/zeron-zgx
+          ZGX_ENGINE="$PWD/built/engine/zeron-engine" ZGX_BIN="$PWD/built/app/zeron-zgx" \
+            scripts/package-zgx-macos.sh
       - name: inspect the bundle
         run: |
           app="target/package-zgx/Zeron.app"

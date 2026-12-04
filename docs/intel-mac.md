@@ -8,11 +8,13 @@ what an Intel Mac needs on top. `intel-mac-sync.yml` runs every hour:
 | `main` | zeronsh/zeron's `main`, commit by commit | nothing is built |
 | `intel-mac` | each zeronsh/zeron release (`vX.Y.Z`) | the push builds and publishes the Intel app |
 
-`intel-mac.yml` builds `intel-mac` as it is, publishes an `intel-vX.Y.Z`
-release, and moves the `intel-feed` release that installed Intel apps update
-from. A build that fails is run again by the next sync, up to three times per
-commit; a dictation UI test that runs out of time on the slow Intel runner is
-also retried once inside the build.
+`intel-mac.yml` builds `intel-mac` as it is, in four jobs: the engine, the app
+and the tests build side by side on three Intel runners, each with its own
+Rust cache (saved only when its job succeeds), then `package` makes the
+bundle. It publishes an `intel-vX.Y.Z` release and moves the `intel-feed`
+release that installed Intel apps update from. A build that fails is run again
+by the next sync, up to three times per commit; a dictation UI test that runs
+out of time on the slow Intel runner is also retried once inside the build.
 
 Local dictation is upstream's, unchanged. Its speech engine (transcribe.cpp)
 is built from source and skips the Metal GPUs of Intel Macs, which lack what
@@ -72,8 +74,8 @@ certificate or a public certificate without its private key cannot replace it.
 Use GitHub's secret settings or `gh secret set --repo JulioAkaminee/zeron
 --env apple-release NAME`; do not put the values in source files or logs.
 
-The workflow imports the identity into a temporary keychain and checks notary
-authentication before compiling. The existing macOS packaging script signs
+The `package` job imports the identity into a temporary keychain and checks
+notary authentication before packaging. The existing macOS packaging script signs
 the engine and app, submits the app and DMG to Apple, and staples the tickets.
 The Intel workflow then checks Gatekeeper acceptance and both tickets before
 publication. A final step restores the keychain list and deletes the temporary
@@ -81,7 +83,7 @@ keychain and API key, including after a failed build.
 
 With none of the five secrets configured, automatic releases continue with
 ad-hoc signing and release notes say so. A partial or invalid configuration
-fails before compilation. `require_signing=true` also fails if the secrets
+fails before packaging. `require_signing=true` also fails if the secrets
 are absent; it never silently produces an ad-hoc build.
 
 ## Validate without replacing a published version
