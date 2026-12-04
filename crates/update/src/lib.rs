@@ -556,6 +556,57 @@ pub fn compiled_feed() -> Option<&'static str> {
     option_env!("ZERON_RELEASE_FEED").filter(|url| !url.trim().is_empty())
 }
 
+/// Where to download this build by hand: `ZERON_LATEST_RELEASE_PAGE` at build
+/// time (the Intel Mac app's own releases), else [`LATEST_RELEASE_PAGE`].
+pub fn latest_release_page() -> &'static str {
+    option_env!("ZERON_LATEST_RELEASE_PAGE")
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or(LATEST_RELEASE_PAGE)
+}
+
+/// Whether `manifest` carries this Mac's app: a release may publish only
+/// arm64's (upstream's, for an Intel Mac). A manifest without files
+/// (latest.txt's) is taken at its word.
+fn lists_mac_app(manifest: &Manifest) -> bool {
+    manifest.files.is_empty() || manifest.files.contains_key(&mac_app_artifact(&manifest.version))
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    fn manifest(files: &[&str]) -> Manifest {
+        Manifest {
+            version: "0.3.24".into(),
+            files: files.iter().map(|f| (f.to_string(), FileMeta::default())).collect(),
+            ..Manifest::default()
+        }
+    }
+
+    #[test]
+    fn a_release_without_this_macs_app_offers_nothing() {
+        assert!(!lists_mac_app(&manifest(&["zeron-0.3.24-macos-other-app.tar.gz"])));
+    }
+
+    #[test]
+    fn a_release_with_this_macs_app_offers_it() {
+        let app = mac_app_artifact("0.3.24");
+        assert!(lists_mac_app(&manifest(&["zeron-0.3.24-macos-other-app.tar.gz", &app])));
+    }
+
+    #[test]
+    fn a_manifest_without_files_is_taken_at_its_word() {
+        assert!(lists_mac_app(&manifest(&[])));
+    }
+
+    #[test]
+    fn the_download_page_defaults_to_upstreams() {
+        if option_env!("ZERON_LATEST_RELEASE_PAGE").is_none() {
+            assert_eq!(latest_release_page(), LATEST_RELEASE_PAGE);
+        }
+    }
+}
+
 fn release_base(edge_url: &str) -> anyhow::Result<String> {
     if let Ok(url) = std::env::var("ZERON_RELEASES_URL")
         && !url.trim().is_empty()
@@ -2275,14 +2326,8 @@ impl Updater {
             channel::macos_version(),
         );
         // A macOS app installs only the release's app for this Mac: none listed
-        // (an Intel Mac's, when only arm64's is published) is nothing to offer,
-        // rather than a download that fails each time. A manifest without
-        // files (latest.txt's) is taken at its word.
-        let has_app = bundle.is_none()
-            || manifest.files.is_empty()
-            || manifest
-                .files
-                .contains_key(&mac_app_artifact(&manifest.version));
+        // is nothing to offer, rather than a download that fails each time.
+        let has_app = bundle.is_none() || lists_mac_app(&manifest);
         let status = UpdateStatus {
             current_version: self.version.to_string(),
             update_available: has_app && offer.installs(),

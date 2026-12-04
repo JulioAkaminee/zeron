@@ -1,29 +1,59 @@
 # Intel Mac builds
 
-`intel-mac.yml` builds the app from `intel-mac`, merging the upstream stable
-tag requested by `intel-mac-sync.yml`. The Intel app uses this fork's
-`intel-feed` release for updates.
+This fork walks with [zeronsh/zeron](https://github.com/zeronsh/zeron), with
+what an Intel Mac needs on top. `intel-mac-sync.yml` runs every hour:
+
+| Branch | Follows | Then |
+| --- | --- | --- |
+| `main` | zeronsh/zeron's `main`, commit by commit | nothing is built |
+| `intel-mac` | each zeronsh/zeron release (`vX.Y.Z`) | the push builds and publishes the Intel app |
+
+`intel-mac.yml` builds `intel-mac` as it is, publishes an `intel-vX.Y.Z`
+release, and moves the `intel-feed` release that installed Intel apps update
+from. A build that fails is run again by the next sync, up to three times per
+commit; a dictation UI test that runs out of time on the slow Intel runner is
+also retried once inside the build.
 
 Local dictation is upstream's, unchanged. Its speech engine (transcribe.cpp)
 is built from source and skips the Metal GPUs of Intel Macs, which lack what
 its kernels need, so models run on the CPU. Cohere Transcribe is much slower
 there than Parakeet Ultra.
 
-## When a release no longer merges
+## What this fork changes
 
-The build merges the requested tag into `intel-mac` and does not push the
-result back. If that step reports conflicts, no update is published until the
-merge is done by hand:
+Keep it small, so merges stay clean:
+
+- `crates/update`: the compiled update feed (`ZERON_RELEASE_FEED`), the
+  download page (`ZERON_LATEST_RELEASE_PAGE`, this fork's releases instead of
+  upstream's arm64 ones), and no update offered when a release lacks this
+  Mac's app. Kept apart from upstream's lines, with their tests beside them.
+- `crates/cli/src/update_cli.rs`: one line, the download page.
+- `.github/workflows/intel-mac.yml`, `intel-mac-sync.yml`, this document and
+  `scripts/intel-macos-signing.sh` (with its test). The workflows and this
+  document are on both `main` and `intel-mac`; keep them alike. `main` needs
+  `intel-mac.yml` too: GitHub only starts a workflow by hand from the default
+  branch's copy.
+
+Upstream's own workflows are disabled in this fork, and the sync disables any
+new one that arrives.
+
+## When a merge conflicts
+
+The sync then fails, names the conflicting files and pushes nothing for that
+branch (a conflict on `main` doesn't hold back `intel-mac`). Merge by hand:
 
 ```sh
-git fetch upstream --tags   # upstream = https://github.com/zeronsh/zeron.git
-git switch intel-mac
-git merge vX.Y.Z            # resolve, commit
-git push origin intel-mac   # builds and publishes
-```
+git remote add upstream https://github.com/zeronsh/zeron.git  # once
+git fetch upstream --tags
 
-Keep the fork's changes small, so this stays rare: they are the compiled update
-feed (`crates/update`), this document, the signing script and the workflow.
+git switch intel-mac
+git merge vX.Y.Z            # the newest release; resolve, commit
+git push origin intel-mac   # builds and publishes
+
+git switch main
+git merge upstream/main     # resolve, commit
+git push origin main
+```
 
 ## Developer ID signing and notarization
 
