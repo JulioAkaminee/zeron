@@ -1,14 +1,26 @@
 name: intel mac sync
 
-# Four times a day: when zeronsh/zeron has a release newer than the Intel Mac
-# app's feed (the "intel-feed" release), build it for Intel (intel-mac.yml on
-# the intel-mac branch, merging the release in). Installed Intel apps then
-# update themselves from the feed. A release that doesn't merge cleanly fails
-# that build; it's retried at the next check.
+# Keeps this fork walking with zeronsh/zeron, every hour:
+#
+#   main       follows zeronsh/zeron's main, commit by commit, plus this
+#              fork's own files (the Intel workflows, their script and docs).
+#   intel-mac  takes each zeronsh/zeron release as it's published: the tag is
+#              merged in and pushed, which builds and publishes the Intel app
+#              (intel-mac.yml). Installed Intel apps then update themselves.
+#
+# A merge that conflicts fails this run with the files to fix; nothing is
+# pushed until it's merged by hand (docs/intel-mac.md). A release whose Intel
+# build failed is built again, up to three times per commit.
+#
+# Pushing needs RELEASE_TOKEN (contents and workflows write): upstream's merges
+# change .github/workflows, which GITHUB_TOKEN may not push, and its pushes
+# would not start intel-mac.yml. Upstream's own workflows stay disabled here.
+#
+# This file and intel-mac.yml live on both main and intel-mac; keep them alike.
 
 on:
   schedule:
-    - cron: "17 0,6,12,18 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -18,29 +30,116 @@ permissions:
 concurrency:
   group: intel-mac-sync
 
+env:
+  UPSTREAM: https://github.com/zeronsh/zeron.git
+
 jobs:
-  check:
+  sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - name: newest Zeron release vs the Intel feed
+      - name: check the token
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::RELEASE_TOKEN is required to push upstream's changes (contents and workflows write access)."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+      - name: git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "$UPSTREAM" "+refs/heads/main:refs/remotes/upstream/main"
+
+      - name: main follows zeronsh/zeron main
+        run: |
+          git switch -C main origin/main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "main already has zeronsh/zeron main ($(git rev-parse --short upstream/main))"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge zeronsh/zeron main into main [skip ci]" upstream/main; then
+            git diff --name-only --diff-filter=U | sed 's/^/::error::conflict in main: /'
+            echo "::error::zeronsh/zeron main conflicts with this fork's main; merge it by hand (docs/intel-mac.md)"
+            git merge --abort
+            exit 1
+          fi
+          git push origin HEAD:main
+          echo "main now at zeronsh/zeron $(git rev-parse --short upstream/main)" >>"$GITHUB_STEP_SUMMARY"
+
+      # A conflict on main doesn't hold back the Intel app.
+      - name: intel-mac takes the newest zeronsh/zeron release
+        id: release
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           tag="$(gh api repos/zeronsh/zeron/releases/latest --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected release tag: $tag"; exit 1; }
-          version="${tag#v}"
-          current="$(gh release download intel-feed -R "$REPO" -p manifest.json -O - 2>/dev/null | jq -r '.version // empty' || true)"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          git fetch --no-tags "$UPSTREAM" "+refs/tags/$tag:refs/tags/$tag"
+          git switch -C intel-mac origin/intel-mac
+          if git merge-base --is-ancestor "$tag" HEAD; then
+            echo "intel-mac already has $tag"
+            exit 0
+          fi
+          # No [skip ci]: this push is what builds the Intel app.
+          if ! git merge --no-edit -m "Merge tag '$tag' into intel-mac" "$tag"; then
+            git diff --name-only --diff-filter=U | sed 's/^/::error::conflict in intel-mac: /'
+            echo "::error::$tag conflicts with intel-mac; merge it by hand (docs/intel-mac.md)"
+            git merge --abort
+            exit 1
+          fi
+          git push origin HEAD:intel-mac
+          echo "pushed=true" >>"$GITHUB_OUTPUT"
+          echo "intel-mac merged $tag; its push builds the Intel app" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: build again a release whose Intel build failed
+        if: ${{ !cancelled() && steps.release.outcome == 'success' && steps.release.outputs.pushed != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          current="$(gh release download intel-feed -R "$GITHUB_REPOSITORY" -p manifest.json -O - 2>/dev/null | jq -r '.version // empty' || true)"
           echo "zeronsh/zeron: $version, Intel feed: ${current:-none}"
           if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" = "$current" ]; then
-            echo "up to date"
+            echo "the Intel feed is up to date"
             exit 0
           fi
-          running="$(gh run list -R "$REPO" -w intel-mac.yml -L 20 --json status --jq '[.[] | select(.status != "completed")] | length')"
-          if [ "$running" -gt 0 ]; then
-            echo "an Intel build is already running; checking again next time"
+          sha="$(git rev-parse origin/intel-mac)"
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/intel-mac.yml/runs?head_sha=$sha&per_page=50" --jq '.workflow_runs')"
+          if [ "$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")" -gt 0 ]; then
+            echo "the Intel build of $TAG is running"
             exit 0
           fi
-          echo "building $tag for Intel"
-          gh workflow run intel-mac.yml -R "$REPO" --ref intel-mac -f upstream_tag="$tag"
+          tries="$(jq '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length' <<<"$runs")"
+          if [ "$tries" -ge 3 ]; then
+            echo "::error::the Intel build of $TAG ($sha) failed $tries times; see the intel mac workflow's runs"
+            exit 1
+          fi
+          echo "building $TAG for Intel again (failed $tries times)"
+          gh workflow run intel-mac.yml -R "$GITHUB_REPOSITORY" --ref intel-mac
+
+      - name: keep upstream's workflows disabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.state == "active") | "\(.id) \(.path)"' |
+          while read -r id path; do
+            case "$path" in
+              .github/workflows/intel-mac.yml | .github/workflows/intel-mac-sync.yml) ;;
+              .github/workflows/*)
+                echo "disabling $path"
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
+                ;;
+            esac
+          done

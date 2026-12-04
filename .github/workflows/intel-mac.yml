@@ -1,17 +1,18 @@
 name: intel mac
 
-# Zeron.app for Intel Macs (x86_64), without dictation (crates/voice: ONNX
-# Runtime has no Intel macOS build). Builds the engine and the zgx app on an
-# Intel runner, packages them as release.yml's macOS job does, checks the
+# Zeron.app for Intel Macs (x86_64). Builds the engine and the zgx app on an
+# Intel runner, packages them as zgx-build.yml's macOS job does, checks the
 # bundle, and publishes the dmg as a GitHub release of this repository.
+# Dictation is upstream's (crates/voice, transcribe.cpp built from source); on
+# an Intel Mac its engine skips the Metal GPU by itself and runs on the CPU.
 # Developer ID signed and notarized when apple-release's five Apple secrets
 # are configured. Without them, builds remain ad-hoc signed.
 #
 # The app updates itself from this repository's "intel-feed" release
 # (ZERON_RELEASE_FEED, crates/update `compiled_feed`): the app tarball, the
 # dmg and manifest.json for the newest build, the manifest written last.
-# intel-mac-sync.yml (on main) starts this with the newest zeronsh/zeron
-# release four times a day.
+# intel-mac-sync.yml (on main) merges each new zeronsh/zeron release into
+# intel-mac and pushes it, which starts this build.
 
 on:
   push:
@@ -19,10 +20,6 @@ on:
     paths-ignore: ["**.md"]
   workflow_dispatch:
     inputs:
-      upstream_tag:
-        description: "A zeronsh/zeron release tag to merge in before building (intel mac sync passes the newest)"
-        required: false
-        default: ""
       build_only:
         description: "Build and upload artifacts without changing releases or the Intel update feed"
         type: boolean
@@ -46,6 +43,7 @@ jobs:
     timeout-minutes: 240
     env:
       ZERON_RELEASE_FEED: https://github.com/${{ github.repository }}/releases/download/intel-feed
+      ZERON_LATEST_RELEASE_PAGE: https://github.com/${{ github.repository }}/releases/latest
     steps:
       - name: check release credentials before compiling
         if: ${{ !inputs.build_only }}
@@ -61,20 +59,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: merge the newest Zeron release
-        if: inputs.upstream_tag != ''
-        env:
-          TAG: ${{ inputs.upstream_tag }}
-        run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
-          git config user.name "github-actions[bot]"
-          git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
-          git fetch --no-tags https://github.com/zeronsh/zeron.git "refs/tags/$TAG:refs/tags/$TAG"
-          if ! git merge --no-edit "$TAG"; then
-            git diff --name-only --diff-filter=U
-            echo "::error::$TAG conflicts with the intel-mac branch; merge it by hand"
-            exit 1
-          fi
       - name: version
         run: |
           test "$(uname -m)" = x86_64
@@ -124,8 +108,12 @@ jobs:
           workspaces: |
             . -> target
             apps/zgx -> target
-      # The dictation stand-in: says why, never opens the microphone.
-      - name: voice tests (no speech runtime on Intel)
+      # Upstream tests dictation on Linux only: this builds its speech engine
+      # (transcribe.cpp, CMake) for Intel and runs the capture and worker tests.
+      # This fork's changes to the updater (crates/update `fork_tests`).
+      - name: the fork's updater tests
+        run: cargo test --locked -p zeron-update --lib fork_tests
+      - name: voice tests on Intel
         run: cargo test --locked -p zeron-voice --lib
       - name: no speech runtime in the build
         run: |
@@ -140,8 +128,12 @@ jobs:
       - name: dictation controls on Intel
         working-directory: apps/zgx
         # Each UI fixture has a wall-clock script budget. Running the hosts
-        # together can time out during module loading on the Intel runner.
-        run: cargo test --release --locked --test dictation -- --test-threads=1
+        # together can time out during module loading on the Intel runner,
+        # and even alone a slow runner sometimes runs out: one retry.
+        run: |
+          cargo test --release --locked --test dictation -- --test-threads=1 && exit 0
+          echo "::warning::dictation tests failed on the Intel runner; retrying once"
+          cargo test --release --locked --test dictation -- --test-threads=1
       - name: the engine, from this commit
         env:
           ZERON_ENGINE_VERSION: ${{ env.ZGX_VERSION }}
@@ -171,6 +163,8 @@ jobs:
             # The app updates from this repository's intel-feed release.
             grep -qF "$ZERON_RELEASE_FEED" "$bin"
           done
+          # Its download link is this repository's, not upstream's arm64 releases.
+          grep -qF "$ZERON_LATEST_RELEASE_PAGE" "$app/Contents/MacOS/zeron"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -d --entitlements - "$app"
           test -f "target/package-zgx/zeron-$ZGX_VERSION-macos-x86_64.dmg"
@@ -208,14 +202,11 @@ jobs:
           else
             signing_notes="Ad-hoc signed: after copying Zeron.app to Applications, open it once with right-click → Open, or System Settings → Privacy & Security → Open Anyway."
           fi
-          notes="Zeron $ZGX_VERSION for Intel Macs (x86_64), built from $(git rev-parse --short HEAD) (${{ github.ref_name }}${{ inputs.upstream_tag && format(' + {0}', inputs.upstream_tag) || '' }}). Installed copies update themselves from here. Dictation is not included (ONNX Runtime has no Intel macOS build). $signing_notes"
+          notes="Zeron $ZGX_VERSION for Intel Macs (x86_64), built from $(git rev-parse --short HEAD) (${{ github.ref_name }}). Installed copies update themselves from here. Dictation runs on the CPU; turn it on in Settings → Voice. $signing_notes"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
             gh release edit "$tag" --notes "$notes" --latest
           else
-            # The upstream merge exists only in this checkout. Publish its
-            # commit with the tag so the release points to the code we built,
-            # rather than GITHUB_SHA (the old intel-mac branch tip).
             if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
                 push origin "$BUILD_SHA:refs/tags/$tag"
