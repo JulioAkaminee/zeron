@@ -1195,6 +1195,12 @@
         "description": "保持登录，但此设备的对话、对话列表和项目不会同步到 Zeron 的服务器。你的其他设备看不到它们，此设备也看不到其他设备的。切换时 Zeron 会重启其引擎。",
         "terms": "同步 本地 离线 隐私 服务器 云端 上传 对话 记录 设备 sync synced local only offline private privacy server cloud upload chats transcripts devices"
       },
+      "error_reporting": {
+        "label": "发送崩溃和错误报告",
+        "description": "自动向 Zeron 发送脱敏后的崩溃和错误报告以帮助修复问题。适用于此应用及其引擎，未登录时也会生效。",
+        "env": "已由 ZERON_DISABLE_ERROR_REPORTING 禁用。",
+        "terms": "崩溃 错误 报告 遥测 诊断 隐私 日志 crash error reports telemetry diagnostics privacy bug logging"
+      },
       "links_in": {
         "external": "默认浏览器。",
         "tab": "对话旁边的浏览器标签页。"
@@ -1233,11 +1239,6 @@
         "on": "对话会继续进行，其他设备也能访问它们。",
         "off": "退出时，Zeron 会在对话完成后停止。",
         "terms": "后台 退出 关闭 引擎 智能体 运行 停止 内存 电池 background quit close engine agents"
-      },
-      "async_delegation": {
-        "label": "在后台委派",
-        "description": "代理将工作交给任意提供方或设备上的子代理，结束自己的回合，并在有结果时被唤醒。关闭后，代理会逐个等待。对每个对话的下一回合生效。",
-        "terms": "子代理, 编排, 等待, 异步"
       }
     },
     "engine": {
